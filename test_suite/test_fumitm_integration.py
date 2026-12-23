@@ -2425,6 +2425,336 @@ class TestProviderMigration(FumitmTestCase):
             assert has_issues is False
 
 
+class TestColimaStartupCertificates(FumitmTestCase):
+    """Colima installs the proxy roots each time a VM starts."""
+
+    BODY_A = 'A' * 120
+    BODY_B = 'B' * 120
+
+    @staticmethod
+    def _pem(body):
+        lines = '\n'.join(body[i:i + 64] for i in range(0, len(body), 64))
+        return f'-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n'
+
+    def _instance(self, tmp_path, monkeypatch, mode='install'):
+        for name in ('COLIMA_HOME', 'LIMA_HOME', 'XDG_CONFIG_HOME'):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv('HOME', str(tmp_path))
+        (tmp_path / '.colima').mkdir()
+        instance = self.create_fumitm_instance(mode=mode)
+        cert = tmp_path / 'proxy.pem'
+        cert.write_text(self._pem(self.BODY_A))
+        extra = tmp_path / 'aikido.pem'
+        extra.write_text(self._pem(self.BODY_B))
+        instance.cert_path = str(cert)
+        instance.extra_roots = [
+            {'container_cert_name': 'aikido', 'path': str(extra)}
+        ]
+        return instance
+
+    def _run_setup(self, instance, profiles):
+        with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_container_certs_present', return_value=True), \
+             patch.object(instance, '_list_colima_profiles', return_value=profiles), \
+             patch.object(instance, '_check_cert_in_colima_vm', return_value=True):
+            return instance.setup_colima_cert()
+
+    STOPPED = (fumitm.ColimaProfile('default', False, 'Stopped', 'docker'),)
+
+    def test_fix_writes_every_root_once_and_then_converges(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        first = self._run_setup(instance, self.STOPPED)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        written = config.read_text()
+        second = self._run_setup(instance, self.STOPPED)
+
+        assert (first.status, first.changed) == ('configured', None)
+        assert second.status == 'already_ok'
+        assert config.read_text() == written
+        assert written.startswith(fumitm.COLIMA_STARTUP_MARKER)
+        assert written.count('BEGIN CERTIFICATE') == 2
+        assert '\ncaCerts:\n  certs:\n  - |\n    -----BEGIN CERTIFICATE-----\n' in written
+        assert list(config.parent.iterdir()) == [config]
+        assert 'installed when it starts' in capsys.readouterr().out
+
+    def test_rotated_root_replaces_the_managed_file(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        self._run_setup(instance, self.STOPPED)
+        Path(instance.cert_path).write_text(self._pem('C' * 120))
+
+        assert instance._colima_startup_state() == 'missing'
+        assert self._run_setup(instance, self.STOPPED).status == 'configured'
+        written = (tmp_path / '.colima/_lima/_config/override.yaml').read_text()
+        assert 'C' * 64 in written
+        assert 'A' * 64 not in written
+
+    def test_a_file_fumitm_did_not_write_is_left_alone(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        config.parent.mkdir(parents=True)
+        config.write_text('cpus: 4\n')
+
+        assert self._run_setup(instance, self.STOPPED).status == 'already_ok'
+        assert config.read_text() == 'cpus: 4\n'
+        output = capsys.readouterr().out
+        assert 'not managed by fumitm' in output
+        assert 'run fumitm --fix after it starts' in output
+
+    @pytest.mark.parametrize('content', [
+        '', f'{fumitm.COLIMA_STARTUP_MARKER}-example\n', '# -----BEGIN CERTIFICATE-----\n',
+    ])
+    def test_only_the_exact_marker_makes_a_file_fumitms(
+        self, tmp_path, monkeypatch, content
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        config.parent.mkdir(parents=True)
+        config.write_text(content)
+
+        assert instance._colima_startup_state() == 'foreign'
+        self._run_setup(instance, self.STOPPED)
+        assert config.read_text() == content
+
+    def test_an_undecodable_file_is_left_alone(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b'\xff\xfe\x80')
+
+        result = self._run_setup(instance, self.STOPPED)
+        assert result.status == 'failed'
+        assert 'cannot be read' in result.message
+        assert config.read_bytes() == b'\xff\xfe\x80'
+
+    def test_a_link_to_a_managed_file_is_not_replaced(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        self._run_setup(instance, self.STOPPED)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        target = tmp_path / 'dotfiles.yaml'
+        config.rename(target)
+        config.symlink_to(target)
+        Path(instance.cert_path).write_text(self._pem('C' * 120))
+
+        self._run_setup(instance, self.STOPPED)
+        assert config.is_symlink()
+        assert 'C' * 64 not in target.read_text()
+
+    def test_commented_out_certificates_are_written_again(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        self._run_setup(instance, self.STOPPED)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        written = config.read_text()
+        head, body = written.split('caCerts:', 1)
+        config.write_text(head + '\n'.join(
+            '# ' + line for line in ('caCerts:' + body).splitlines()
+        ))
+
+        assert self._run_setup(instance, self.STOPPED).status == 'configured'
+        assert config.read_text() == written
+
+    @pytest.mark.parametrize(('dropped', 'status', 'count'), [
+        (True, 'failed', 2), (False, 'configured', 1),
+    ])
+    def test_a_root_is_removed_only_when_it_was_not_lost_to_an_error(
+        self, tmp_path, monkeypatch, dropped, status, count
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        self._run_setup(instance, self.STOPPED)
+        instance.extra_roots = []
+        instance._extra_roots_dropped = dropped
+
+        assert self._run_setup(instance, self.STOPPED).status == status
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        assert config.read_text().count('BEGIN CERTIFICATE') == count
+
+    def test_a_new_primary_is_written_but_a_lost_root_is_reported(
+        self, tmp_path, monkeypatch
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        self._run_setup(instance, self.STOPPED)
+        Path(instance.cert_path).write_text(self._pem('C' * 120))
+        extra_roots, instance.extra_roots = instance.extra_roots, []
+        instance._extra_roots_dropped = True
+
+        result = self._run_setup(instance, self.STOPPED)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        assert (result.status, result.changed) == ('failed', True)
+        assert 'could not be obtained' in result.message
+        assert 'C' * 64 in config.read_text()
+
+        instance.extra_roots = extra_roots
+        instance._extra_roots_dropped = False
+        assert self._run_setup(instance, self.STOPPED).status == 'configured'
+        assert 'B' * 64 in config.read_text()
+
+    def test_an_unobtainable_supplemental_root_is_remembered(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        instance.extra_roots = [{'key': 'aikido', 'name': 'Aikido'}]
+        with patch.object(instance, '_get_aikido_root_cert', return_value=None):
+            instance._prepare_extra_roots()
+        assert instance.extra_roots == []
+        assert instance._extra_roots_dropped is True
+
+    def test_a_run_for_another_user_names_the_assumed_location(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        with patch.object(instance, '_is_running_as_sudo', return_value=True), \
+             patch.object(instance, '_fix_ownership'):
+            self._run_setup(instance, self.STOPPED)
+        assert 'Assuming the user' in capsys.readouterr().out
+
+    @pytest.mark.parametrize(('startup_state', 'changed'), [('missing', True), ('ok', None)])
+    def test_failed_host_copy_reports_what_is_known(
+        self, tmp_path, monkeypatch, startup_state, changed
+    ):
+        """A startup write is a change; a partial copy alone leaves it unknown."""
+        instance = self._instance(tmp_path, monkeypatch)
+        if startup_state == 'ok':
+            instance._write_colima_startup_config()
+        with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_container_certs_present', return_value=False), \
+             patch.object(
+                 instance, '_install_container_certs', side_effect=PermissionError('denied')
+             ), \
+             patch.object(instance, '_list_colima_profiles', return_value=self.STOPPED):
+            result = instance.setup_colima_cert()
+
+        assert result.status == 'failed'
+        assert result.changed is changed
+        assert 'denied' in result.message
+
+    def test_a_dangling_link_is_left_alone(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        config.parent.mkdir(parents=True)
+        config.symlink_to(tmp_path / 'dotfiles/override.yaml')
+
+        self._run_setup(instance, self.STOPPED)
+        assert config.is_symlink()
+
+    def test_retired_root_is_removed_after_an_overlapping_rotation(
+        self, tmp_path, monkeypatch
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        cert = Path(instance.cert_path)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        cert.write_text(self._pem(self.BODY_A) + self._pem('C' * 120))
+        self._run_setup(instance, self.STOPPED)
+        assert config.read_text().count('BEGIN CERTIFICATE') == 3
+
+        cert.write_text(self._pem('C' * 120))
+        assert self._run_setup(instance, self.STOPPED).status == 'configured'
+        assert 'A' * 64 not in config.read_text()
+
+    def test_status_uses_the_current_root_not_the_saved_copy(
+        self, tmp_path, monkeypatch
+    ):
+        instance = self._instance(tmp_path, monkeypatch, mode='status')
+        current = tmp_path / 'current.pem'
+        current.write_text(self._pem('C' * 120))
+        old = self._pem(self.BODY_A) + self._pem(self.BODY_B)
+        new = self._pem('C' * 120) + self._pem(self.BODY_B)
+        for bundle, expected in ((old, False), (new, True)):
+            with patch('subprocess.run', return_value=MagicMock(
+                returncode=0, stdout=bundle
+            )):
+                assert instance._check_cert_in_colima_vm(
+                    'default', str(current)
+                ) is expected
+
+    def test_colima_can_read_the_file_and_crlf_input_is_normalised(
+        self, tmp_path, monkeypatch
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        Path(instance.cert_path).write_bytes(
+            ('subject=proxy\n' + self._pem(self.BODY_A)).replace('\n', '\r\n').encode()
+        )
+        self._run_setup(instance, self.STOPPED)
+        config = tmp_path / '.colima/_lima/_config/override.yaml'
+        assert config.stat().st_mode & 0o777 == 0o644
+        assert b'\r' not in config.read_bytes()
+        assert b'subject=' not in config.read_bytes()
+        assert instance._colima_startup_state() == 'ok'
+
+    def test_write_failure_is_reported_and_leaves_no_partial_file(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        with patch('fumitm.os.replace', side_effect=PermissionError('denied')):
+            result = self._run_setup(instance, self.STOPPED)
+
+        assert result.status == 'failed'
+        assert 'denied' in result.message
+        assert result.changed is False
+        assert 'installed when it starts' not in capsys.readouterr().out
+        assert list((tmp_path / '.colima/_lima/_config').iterdir()) == []
+
+    @pytest.mark.parametrize('text', [
+        'not a certificate\n',
+        'VALID-----BEGIN CERTIFICATE-----\nQUJD',
+        'VALID-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n',
+    ])
+    def test_a_missing_or_truncated_certificate_is_never_written_out(
+        self, tmp_path, monkeypatch, text
+    ):
+        instance = self._instance(tmp_path, monkeypatch)
+        Path(instance.cert_path).write_text(
+            text.replace('VALID', self._pem(self.BODY_A))
+        )
+
+        assert self._run_setup(instance, self.STOPPED).status == 'failed'
+        assert not (tmp_path / '.colima/_lima/_config/override.yaml').exists()
+
+    def test_status_reports_the_missing_file_without_writing_it(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        instance = self._instance(tmp_path, monkeypatch, mode='status')
+        with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_list_colima_profiles', return_value=self.STOPPED):
+            assert instance.check_colima_status(instance.cert_path) is True
+
+        assert 'does not install the certificate when a VM starts' in capsys.readouterr().out
+        assert not (tmp_path / '.colima/_lima').exists()
+
+    def test_config_path_follows_colima(self, tmp_path, monkeypatch):
+        instance = self._instance(tmp_path, monkeypatch)
+        suffix = Path('_config/override.yaml')
+
+        def path():
+            return Path(instance._colima_startup_config_path())
+
+        assert path() == tmp_path / '.colima/_lima' / suffix
+        monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+        assert path() == tmp_path / '.colima/_lima' / suffix
+        (tmp_path / '.colima').rmdir()
+        assert path() == tmp_path / 'xdg/colima/_lima' / suffix
+        monkeypatch.setenv('COLIMA_HOME', str(tmp_path / 'absent'))
+        assert path() == tmp_path / 'xdg/colima/_lima' / suffix
+        monkeypatch.setenv('COLIMA_HOME', str(tmp_path))
+        assert path() == tmp_path / '_lima' / suffix
+        monkeypatch.setenv('LIMA_HOME', str(tmp_path / 'lima'))
+        assert path() == tmp_path / 'lima' / suffix
+
+    def test_vm_check_reads_the_trusted_bundle(self, tmp_path, monkeypatch):
+        """Certificates count whatever Lima called their files."""
+        instance = self._instance(tmp_path, monkeypatch)
+        both = self._pem(self.BODY_A) + self._pem(self.BODY_B)
+        for returncode, bundle, expected in (
+            (0, both, True),
+            (0, self._pem(self.BODY_A), False),
+            (1, both, False),
+        ):
+            with patch('subprocess.run', return_value=MagicMock(
+                returncode=returncode, stdout=bundle
+            )):
+                assert instance._check_cert_in_colima_vm('default') is expected
+
+
 class TestToolResultAccuracy(FumitmTestCase):
     """Tests that setup functions return accurate ToolResult statuses."""
 
@@ -2877,6 +3207,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         """setup_colima_cert returns already_ok when cert already installed."""
         instance = self.create_fumitm_instance(mode='install')
         with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_colima_startup_state', return_value='ok'), \
              patch.object(instance, '_colima_profile_for_tool', return_value='default'), \
              patch('os.path.exists', return_value=True), \
              patch.object(instance, 'certificate_likely_exists_in_file', return_value=True), \
@@ -2890,6 +3221,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         instance = self.create_fumitm_instance(mode='install')
         instance.cert_path = '/tmp/fake-cert.pem'
         with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_colima_startup_state', return_value='ok'), \
              patch.object(instance, '_colima_profile_for_tool', return_value='default'), \
              patch('os.path.exists', return_value=False), \
              patch.object(instance, 'certificate_likely_exists_in_file', return_value=False), \
@@ -2928,6 +3260,7 @@ class TestToolResultAccuracy(FumitmTestCase):
             return cmd in ('colima',)  # docker is absent
 
         with patch.object(instance, 'command_exists', side_effect=selective_command_exists), \
+             patch.object(instance, '_colima_startup_state', return_value='ok'), \
              patch.object(instance, '_colima_profile_for_tool', return_value='default'), \
              patch('os.path.exists', return_value=False), \
              patch.object(instance, 'certificate_likely_exists_in_file', return_value=False), \
@@ -2956,6 +3289,7 @@ class TestToolResultAccuracy(FumitmTestCase):
 
         with patch.dict(os.environ, {'DOCKER_HOST': endpoint}), \
              patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_colima_startup_state', return_value='ok'), \
              patch.object(instance, '_container_certs_present', return_value=True), \
              patch('subprocess.run', return_value=MagicMock(returncode=0)) as mock_run, \
              patch.object(
@@ -3105,7 +3439,7 @@ class TestToolResultAccuracy(FumitmTestCase):
             ]),
             patch.object(
                 instance, '_check_cert_in_colima_vm',
-                side_effect=lambda name: name not in missing,
+                side_effect=lambda name, primary=None: name not in missing,
             ),
             patch.object(
                 instance, '_install_cert_via_colima_ssh',
@@ -3115,6 +3449,7 @@ class TestToolResultAccuracy(FumitmTestCase):
             ),
             patch.object(instance, '_restart_docker_in_colima', return_value=True),
             patch.object(instance, '_install_cert_in_docker_vm'),
+            patch.object(instance, '_colima_startup_state', return_value='ok'),
         )
 
     def test_colima_repairs_only_the_running_profile_that_lacks_the_cert(self, capsys):
@@ -3123,7 +3458,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         patches = self._colima_multi_profile_patches(instance, missing={'mssql'})
         with patches[0], patches[1], patches[2], patches[3], \
              patches[4] as mock_install, patches[5] as mock_restart, \
-             patches[6] as mock_nsenter:
+             patches[6] as mock_nsenter, patches[7]:
             result = instance.setup_colima_cert()
 
         assert result.status == 'configured'
@@ -3140,7 +3475,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         instance = self.create_fumitm_instance(mode='install')
         patches = self._colima_multi_profile_patches(instance, missing=set())
         with patches[0], patches[1], patches[2], patches[3] as mock_check, \
-             patches[4] as mock_install, patches[5] as mock_restart, patches[6]:
+             patches[4] as mock_install, patches[5] as mock_restart, patches[6], patches[7]:
             result = instance.setup_colima_cert()
 
         assert result.status == 'already_ok'
@@ -3160,7 +3495,7 @@ class TestToolResultAccuracy(FumitmTestCase):
             install_results={'dnsnet': (False, 'colima ssh timed out')},
         )
         with patches[0], patches[1], patches[2], patches[3], \
-             patches[4] as mock_install, patches[5] as mock_restart, patches[6]:
+             patches[4] as mock_install, patches[5] as mock_restart, patches[6], patches[7]:
             result = instance.setup_colima_cert()
 
         assert result.status == 'failed'
@@ -3175,6 +3510,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         """A containerd profile is repaired without touching a Docker service."""
         instance = self.create_fumitm_instance(mode='install')
         with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_colima_startup_state', return_value='ok'), \
              patch.object(instance, '_container_certs_present', return_value=True), \
              patch.object(instance, '_list_colima_profiles', return_value=[
                  fumitm.ColimaProfile('ctr', True, 'Running', 'containerd'),
@@ -3196,7 +3532,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         instance = self.create_fumitm_instance(mode='status')
         patches = self._colima_multi_profile_patches(instance, missing={'mssql'})
         with patches[0], patches[1], patches[2], patches[3], \
-             patches[4] as mock_install, patches[5] as mock_restart, patches[6]:
+             patches[4] as mock_install, patches[5] as mock_restart, patches[6], patches[7]:
             instance.setup_colima_cert()
 
         mock_install.assert_not_called()
@@ -3211,7 +3547,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         patches = self._colima_multi_profile_patches(instance, missing={'mssql'})
         with patches[0], patches[2], patches[3] as mock_check, \
              patches[4] as mock_install, patches[5] as mock_restart, \
-             patches[6] as mock_nsenter, \
+             patches[6] as mock_nsenter, patches[7], \
              patch('os.path.exists', return_value=True), \
              patch.object(instance, '_status_container_certs_present', return_value=True):
             has_issues = instance.check_colima_status('/tmp/fake-cert.pem')
@@ -3233,6 +3569,7 @@ class TestToolResultAccuracy(FumitmTestCase):
         """With one healthy profile the report has no issues."""
         instance = self.create_fumitm_instance()
         with patch.object(instance, 'command_exists', return_value=True), \
+             patch.object(instance, '_colima_startup_state', return_value='ok'), \
              patch.object(
                  instance, '_list_colima_profiles',
                  return_value=[fumitm.ColimaProfile('default', True, 'Running', 'docker')],

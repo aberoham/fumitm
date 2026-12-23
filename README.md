@@ -163,7 +163,7 @@ Something amiss or not quite right? Please post the full output of a run to an i
 - **wget**: configures the `ca_certificate` in the `.wgetrc` file
 - **Podman**: installs certificate in `~/.docker/certs.d/` (persistent) and Podman VM's trust store (if running)
 - **Rancher Desktop**: installs certificate in `~/.docker/certs.d/` (persistent) and Rancher VM's trust store (if running)
-- **Colima**: installs certificate in `~/.docker/certs.d/` (persistent, applied on start) and Colima VM's trust store (if running)
+- **Colima**: installs certificate in the trust store of every running Colima VM, and writes `~/.colima/_lima/_config/override.yaml` so that every VM, including a recreated or new one, gets it at each start. An `override.yaml` that fumitm did not write is left unchanged. Also keeps a copy in `~/.docker/certs.d/` for Docker builds
 - **Android Emulator**: helps install certificate on running Android emulators
 - **Gradle**: honors `org.gradle.java.home` when present. Without Aikido, it rebuilds `~/.gradle/custom-cacerts` (respecting `GRADLE_USER_HOME`) as a PKCS12 truststore seeded from Gradle's JDK, imports the current proxy CA chain, and points `gradle.properties` at that managed store. With Aikido active, fumitm verifies that Gradle's JDK trusts every available proxy root before removing its custom truststore settings and exact TLS 1.2 pin. Aikido maintains its own root; fumitm maintains the provider root. Aikido-marked blocks, other user truststores, and different TLS choices are preserved.
  

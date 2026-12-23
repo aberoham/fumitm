@@ -250,6 +250,10 @@ ToolResult = namedtuple(
     'ToolResult', ['tool', 'status', 'message', 'changed'], defaults=[None]
 )
 
+# First line of the Lima override file that fumitm writes for Colima. A file
+# without it belongs to the user and is left alone.
+COLIMA_STARTUP_MARKER = '# Managed by fumitm'
+
 # One Colima profile covered by the Colima tool. `status` is the state Colima
 # reports ('Running', 'Stopped', ...) or 'Unknown' when it could not be read;
 # `runtime` is Colima's container runtime ('docker', 'containerd', ...) or ''
@@ -378,6 +382,8 @@ class FumitmPython:
         self._extra_root_temp_files = []
         self._aikido_active = False
         self.extra_roots = self._resolve_extra_roots(with_aikido, no_aikido)
+        # True when a detected supplemental root could not be obtained in this run.
+        self._extra_roots_dropped = False
 
         # Scope controls what runs when root runs without --run-as-user.
         # A 'system' tool always runs. A 'user' tool needs HOME.
@@ -3132,6 +3138,7 @@ class FumitmPython:
             if path:
                 entry['path'] = path
                 resolved.append(entry)
+        self._extra_roots_dropped = len(resolved) < len(self.extra_roots)
         self.extra_roots = resolved
 
     def _is_valid_pem_cert(self, pem_text):
@@ -6184,25 +6191,196 @@ class FumitmPython:
         """Build a Colima command for one profile."""
         return ['colima', '--profile', profile, *args]
 
-    def _check_cert_in_colima_vm(self, profile='default'):
-        """Check whether every managed CA cert exists in a Colima VM."""
+    def _container_cert_fingerprints(self, primary_cert_path=None):
+        """Return the fingerprints of every managed root, or None if one is unreadable.
+
+        Args:
+            primary_cert_path: The primary root to use instead of cert_path. Status
+                mode passes its temporary copy, because cert_path may be unwritten
+                or out of date.
+        """
+        paths = [primary_cert_path or self.cert_path]
+        paths.extend(e['path'] for e in self.extra_roots if e.get('path'))
+        fingerprints = set()
+        for path in paths:
+            found = self._cert_fingerprints(path)
+            if not found:
+                return None
+            fingerprints.update(found)
+        return fingerprints
+
+    def _check_cert_in_colima_vm(self, profile='default', primary_cert_path=None):
+        """Check whether a Colima VM trusts every managed CA cert.
+
+        Reads the VM's CA bundle rather than looking for fumitm's file names:
+        certificates that Lima installs at startup have names of their own, and a
+        copied file is not trusted until update-ca-certificates has run.
+        """
+        expected = self._container_cert_fingerprints(primary_cert_path)
+        if expected is None:
+            return False
         try:
-            for cert_name, _ in self._all_container_certs():
-                result = subprocess.run(
-                    self._colima_cmd(
-                        profile, 'ssh', '--', 'test', '-f',
-                        f'/usr/local/share/ca-certificates/{cert_name}.crt'
-                    ),
-                    capture_output=True, timeout=30, check=False
-                )
-                if result.returncode != 0:
-                    return False
-            return True
+            result = subprocess.run(
+                self._colima_cmd(
+                    profile, 'ssh', '--', 'cat', '/etc/ssl/certs/ca-certificates.crt'
+                ),
+                capture_output=True, text=True, timeout=30, check=False
+            )
+            return result.returncode == 0 and expected.issubset(
+                self._pem_fingerprints(result.stdout, f'Colima profile {profile}')
+            )
         except subprocess.TimeoutExpired:
             self.print_debug(f"Timed out checking Colima profile {profile}")
             return False
-        except Exception:
+        except Exception as e:
+            self.print_debug(f"Could not check Colima profile {profile}: {e}")
             return False
+
+    @staticmethod
+    def _colima_startup_config_path():
+        """Return the Lima override file that applies to every Colima VM.
+
+        Follows Colima's own lookup: LIMA_HOME, then COLIMA_HOME if it exists,
+        then ~/.colima if it exists, then XDG_CONFIG_HOME, then the platform's
+        default.
+        """
+        lima_home = os.environ.get('LIMA_HOME')
+        if not lima_home:
+            colima_home = os.environ.get('COLIMA_HOME')
+            if not colima_home or not os.path.exists(colima_home):
+                colima_home = os.path.expanduser('~/.colima')
+                if not os.path.exists(colima_home):
+                    xdg_home = os.environ.get('XDG_CONFIG_HOME')
+                    if xdg_home:
+                        colima_home = os.path.join(xdg_home, 'colima')
+                    elif platform.system() != 'Darwin':
+                        colima_home = os.path.expanduser('~/.config/colima')
+            lima_home = os.path.join(colima_home, '_lima')
+        return os.path.join(lima_home, '_config', 'override.yaml')
+
+    def _colima_startup_state(self, primary_cert_path=None):
+        """Report whether Colima installs every proxy root when a VM starts.
+
+        Returns:
+            str: One of
+                'ok': fumitm's override file is exactly what it would write now.
+                'missing': fumitm must write the file.
+                'foreign': the file is someone else's, or a link. fumitm neither
+                    edits nor interprets it.
+                'unreadable': the file exists and cannot be read.
+                'held': the file is right except that it also holds a root fumitm
+                    detected and could not obtain in this run, so it is kept.
+        """
+        path = self._colima_startup_config_path()
+        if not os.path.lexists(path):
+            return 'missing'
+        if os.path.islink(path):
+            return 'foreign'
+        try:
+            with open(path, 'r') as f:
+                content = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            self.print_debug(f"Could not read {path}: {e}")
+            return 'unreadable'
+        if content.split('\n', 1)[0] != COLIMA_STARTUP_MARKER:
+            return 'foreign'
+        try:
+            if content == self._colima_startup_config(primary_cert_path):
+                return 'ok'
+        except (OSError, ValueError) as e:
+            self.print_debug(f"Could not build the Colima startup certificates: {e}")
+            return 'missing'
+        expected = self._container_cert_fingerprints(primary_cert_path)
+        if self._extra_roots_dropped and expected < set(self._pem_fingerprints(content, path)):
+            return 'held'
+        return 'missing'
+
+    def _colima_startup_problem(self, state):
+        """Describe a startup state that fumitm --fix does not repair, or return None."""
+        path = self._colima_startup_config_path()
+        return {
+            'foreign': (
+                f"{path} is not managed by fumitm and is left unchanged. Unless it installs "
+                "the certificates (caCerts), a recreated VM needs fumitm --fix"
+            ),
+            'unreadable': f"{path} cannot be read, so Colima may not start",
+            'held': (
+                f"{path} is kept, because a proxy root it holds could not be obtained in this run"
+            ),
+        }.get(state)
+
+    def _print_colima_location_assumption(self):
+        """Say when Colima's directory is assumed because fumitm runs for another user."""
+        names = ('LIMA_HOME', 'COLIMA_HOME', 'XDG_CONFIG_HOME')
+        if self._is_running_as_sudo() and not any(os.environ.get(n) for n in names):
+            self.print_info(
+                f"  Assuming the user's Colima files are in the default place; {', '.join(names)} "
+                "from their shell are not visible to this run"
+            )
+
+    def _colima_startup_config(self, primary_cert_path=None):
+        """Return the text of the override file that installs every proxy root.
+
+        The certificates are embedded rather than named by path, because Lima
+        refuses to start a VM when a listed file is missing. Each one is encoded
+        again and the list is sorted, so equal roots always give equal text.
+
+        Raises:
+            OSError: A certificate file could not be read.
+            ValueError: A certificate file is empty or damaged.
+        """
+        paths = [primary_cert_path or self.cert_path]
+        paths.extend(e['path'] for e in self.extra_roots if e.get('path'))
+        bodies = set()
+        for cert_path in paths:
+            with open(cert_path, 'r') as f:
+                text = f.read()
+            found = re.findall(
+                r'-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----', text
+            )
+            if not found or len(found) != text.count('-----BEGIN CERTIFICATE-----'):
+                raise ValueError(f"{cert_path} is empty or holds a damaged certificate")
+            for body in found:
+                der = base64.b64decode(''.join(body.split()), validate=True)
+                bodies.add(base64.b64encode(der).decode('ascii'))
+
+        lines = [
+            COLIMA_STARTUP_MARKER,
+            '# Lima adds these CA certificates to every Colima VM each time it starts.',
+            '# fumitm replaces this file. Remove the first line to manage it yourself.',
+            'caCerts:',
+            '  certs:',
+        ]
+        for body in sorted(bodies):
+            lines.append('  - |')
+            lines.append('    -----BEGIN CERTIFICATE-----')
+            lines.extend(f'    {body[i:i + 64]}' for i in range(0, len(body), 64))
+            lines.append('    -----END CERTIFICATE-----')
+        return '\n'.join(lines) + '\n'
+
+    def _write_colima_startup_config(self):
+        """Write the override file that installs every proxy root at VM startup.
+
+        Raises:
+            OSError: The file or a certificate could not be read or written.
+            ValueError: A certificate file is empty or damaged.
+        """
+        content = self._colima_startup_config()
+        path = self._colima_startup_config_path()
+        directory = os.path.dirname(path)
+        self._safe_makedirs(directory)
+        fd, staging = tempfile.mkstemp(prefix='.fumitm-override-', dir=directory)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(content)
+            # Colima must read the file even where a root run cannot hand over
+            # its ownership; the certificates in it are public.
+            os.chmod(staging, 0o644)
+            self._fix_ownership(staging)
+            os.replace(staging, path)
+        finally:
+            if os.path.exists(staging):
+                os.unlink(staging)
 
     def _install_cert_via_colima_ssh(self, profile='default'):
         """Install the certificate into the Colima VM with colima ssh.
@@ -6245,7 +6423,9 @@ class FumitmPython:
         fumitm keeps persistent copies in ~/.docker/certs.d/ and installs the roots
         into every running Colima profile with colima ssh. Docker is restarted only
         in Docker-runtime profiles it changed; other runtimes are told to restart.
-        Stopped profiles are reported and left stopped. The native route is
+        Stopped profiles are reported and left stopped. A Lima override file
+        installs the roots again whenever a VM starts, so a stopped, recreated or
+        new profile needs no further repair. The native route is
         authoritative: falling back to Docker nsenter could target a different
         installed runtime and could require the registry access that this repair
         is meant to restore.
@@ -6261,19 +6441,51 @@ class FumitmPython:
         profiles = self._colima_profiles_for_tool()
         running = [p for p in profiles if p.running]
         needs_cert = {p.name for p in running if not self._check_cert_in_colima_vm(p.name)}
+        startup_path = self._colima_startup_config_path()
+        startup_state = self._colima_startup_state()
+        startup_changed = False
+        failures = []
+
+        if startup_state == 'missing' and self.is_install_mode():
+            try:
+                self._write_colima_startup_config()
+                startup_state = 'ok'
+                startup_changed = True
+                self.print_info(
+                    f"Colima installs the certificate at every start ({startup_path})"
+                )
+                if self._extra_roots_dropped:
+                    failures.append(
+                        f'{startup_path} lacks a proxy root that could not be obtained in this run'
+                    )
+            except (OSError, ValueError) as e:
+                self.print_warn(f"Failed to write {startup_path}: {e}")
+                failures.append(f'Startup certificates not written: {e}')
+        startup_problem = self._colima_startup_problem(startup_state)
+        if startup_problem:
+            self.print_warn(startup_problem)
+            if startup_state != 'foreign':
+                failures.append(startup_problem)
+        self._print_colima_location_assumption()
 
         for p in profiles:
             if p.running:
                 continue
             if p.status == 'Unknown':
                 self.print_warn(f"Could not read the state of Colima profile {p.name}")
+            elif startup_state == 'ok':
+                self.print_info(
+                    f"Colima profile {p.name} is {p.status.lower()} - the certificate "
+                    "is installed when it starts"
+                )
             else:
                 self.print_info(
                     f"Colima profile {p.name} is {p.status.lower()} - run fumitm --fix "
                     "after it starts to install the certificate"
                 )
 
-        if persistent_installed and not needs_cert:
+        if (persistent_installed and not needs_cert and startup_state != 'missing'
+                and not startup_changed and not failures):
             self.print_debug("Colima certificate already installed, skipping")
             return ToolResult('colima', 'already_ok', 'Certificate already installed')
 
@@ -6282,6 +6494,10 @@ class FumitmPython:
         if not self.is_install_mode():
             if not persistent_installed:
                 self.print_action(f"Would copy certificate to {cert_dest} (persistent)")
+            if startup_state == 'missing':
+                self.print_action(
+                    f"Would write {startup_path} to install the certificate at every start"
+                )
             for p in running:
                 if p.name in needs_cert:
                     self.print_action(f"Would install certificate into Colima profile {p.name}")
@@ -6289,11 +6505,16 @@ class FumitmPython:
 
         persistent_changed = False
         vm_changed = False
-        vm_failures = []
 
         if not persistent_installed:
-            self._install_container_certs(docker_certs_dir)
-            persistent_changed = True
+            try:
+                self._install_container_certs(docker_certs_dir)
+                persistent_changed = True
+            except OSError as e:
+                self.print_warn(f"Failed to copy certificate to {docker_certs_dir}: {e}")
+                failures.append(f'Persistent cert not installed: {e}')
+                # Some roots may have been copied before the failure.
+                persistent_changed = None
 
         for p in running:
             if p.name not in needs_cert:
@@ -6305,7 +6526,7 @@ class FumitmPython:
                 self.print_warn(
                     f"Failed to install certificate into Colima profile {p.name}: {msg}"
                 )
-                vm_failures.append(f'VM install failed in profile {p.name}: {msg}')
+                failures.append(f'VM install failed in profile {p.name}: {msg}')
                 continue
             self.print_info(f"{msg} ({p.name})")
             vm_changed = True
@@ -6315,19 +6536,18 @@ class FumitmPython:
                     f"the certificate to take effect: colima restart --profile {p.name}"
                 )
             elif not self._restart_docker_in_colima(p.name):
-                vm_failures.append(
+                failures.append(
                     f'VM certificate installed in profile {p.name} but '
                     'Docker engine restart failed'
                 )
 
-        if vm_failures:
-            message = '; '.join(vm_failures)
+        changed = startup_changed or vm_changed or persistent_changed
+        if failures:
+            message = '; '.join(failures)
             if persistent_changed:
                 message = f'Persistent cert installed; {message}'
-            return ToolResult(
-                'colima', 'failed', message, persistent_changed or vm_changed
-            )
-        if persistent_changed or vm_changed:
+            return ToolResult('colima', 'failed', message, changed)
+        if changed:
             return ToolResult('colima', 'configured', 'Certificate installed')
         return ToolResult('colima', 'already_ok', 'Certificate already installed')
 
@@ -7710,7 +7930,9 @@ https.get('{test_url}', {{headers: {{'User-Agent': 'Mozilla/5.0'}}}}, (res) => {
             if self._docker_is_running():
                 colima_profile = self._active_colima_profile_for_docker()
                 if colima_profile:
-                    vm_has_cert = self._check_cert_in_colima_vm(colima_profile)
+                    vm_has_cert = self._check_cert_in_colima_vm(
+                        colima_profile, temp_warp_cert
+                    )
                 else:
                     vm_has_cert = self._check_cert_in_docker_vm()
                 if vm_has_cert:
@@ -7745,8 +7967,9 @@ https.get('{test_url}', {{headers: {{'User-Agent': 'Mozilla/5.0'}}}}, (res) => {
     def check_colima_status(self, temp_warp_cert):
         """Report the status of the Colima configuration.
 
-        Examines the permanent ~/.docker/certs.d/ location and the CA store of
-        every running Colima profile, and names each profile with its state.
+        Examines the permanent ~/.docker/certs.d/ location, the certificates Colima
+        installs at startup and the CA store of every running Colima profile, and
+        names each profile with its state.
         """
         has_issues = False
         if self.command_exists('colima'):
@@ -7765,6 +7988,24 @@ https.get('{test_url}', {{headers: {{'User-Agent': 'Mozilla/5.0'}}}}, (res) => {
                 self.print_warn("  ✗ Certificate not installed in ~/.docker/certs.d/")
                 has_issues = True
 
+            startup_path = self._colima_startup_config_path()
+            startup_state = self._colima_startup_state(temp_warp_cert)
+            if startup_state == 'ok':
+                self.print_info(
+                    f"  ✓ Colima installs the certificate at every start ({startup_path})"
+                )
+            elif startup_state == 'missing':
+                self.print_warn(
+                    "  ✗ Colima does not install the certificate when a VM starts "
+                    "(run fumitm --fix to install)"
+                )
+                has_issues = True
+            else:
+                mark = '-' if startup_state == 'foreign' else '✗'
+                self.print_warn(f"  {mark} {self._colima_startup_problem(startup_state)}")
+                has_issues = has_issues or startup_state != 'foreign'
+            self._print_colima_location_assumption()
+
             for p in profiles:
                 if p.status == 'Unknown':
                     self.print_warn(
@@ -7772,11 +8013,14 @@ https.get('{test_url}', {{headers: {{'User-Agent': 'Mozilla/5.0'}}}}, (res) => {
                     )
                     has_issues = True
                 elif not p.running:
-                    self.print_info(
-                        f"  - Colima profile {p.name}: {p.status.lower()} "
-                        "(run fumitm --fix after it starts)"
+                    note = (
+                        "certificate is installed when it starts"
+                        if startup_state == 'ok' else "run fumitm --fix after it starts"
                     )
-                elif self._check_cert_in_colima_vm(p.name):
+                    self.print_info(
+                        f"  - Colima profile {p.name}: {p.status.lower()} ({note})"
+                    )
+                elif self._check_cert_in_colima_vm(p.name, temp_warp_cert):
                     self.print_info(
                         f"  ✓ Colima profile {p.name}: running, certificate installed in VM"
                     )
